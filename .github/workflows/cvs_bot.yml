@@ -1,0 +1,35 @@
+name: CVS PRO v5 Cloud Bot
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cvs-v5-bot
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Dependencies
+        run: pip install requests pandas numpy
+      - name: Run CVS v5 Scan
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python cvs_v5_bot.py --once
+      - name: Save Trade State
+        run: |
+          git config user.name "cvs-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add cvs_v5_state.json || true
+          git diff --staged --quiet || (git commit -m "update state" && git push)
