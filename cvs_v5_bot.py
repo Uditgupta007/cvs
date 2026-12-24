@@ -490,8 +490,6 @@ def run_once():
 if __name__ == "__main__":
     if "--once" in sys.argv:
         summary = run_once()
-        if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
-            send_telegram("✅ <b>CVS PRO v5 Cloud Bot Active (24/7)</b>\n\n" + "\n".join(summary))
     else:
         print("CVS PRO v5 Telegram Bot started (checking every 60s)...")
         send_telegram("✅ <b>CVS PRO v5 Bot Online</b>\nTracking: ETH (15m), BTC (15m), SOL (1h)")
