@@ -1,11 +1,19 @@
 {
   "ETHUSDT_15m": {
-    "last_ts": 1798174800000,
-    "posDir": 0,
-    "cooldown_left": 0
+    "last_ts": 1798175700000,
+    "posDir": 1,
+    "cooldown_left": 0,
+    "entryPx": 1572.32,
+    "stopDist": 17.435893895744357,
+    "slPx": 1554.8841061042556,
+    "tp1Px": 1598.4738408436165,
+    "tp2Px": 1615.9097347393608,
+    "tp3Px": 1642.0635755829774,
+    "hitTP1": false,
+    "hitTP2": false
   },
   "BTCUSDT_15m": {
-    "last_ts": 1798174800000,
+    "last_ts": 1798175700000,
     "posDir": 0,
     "cooldown_left": 0
   },
