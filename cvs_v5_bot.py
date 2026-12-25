@@ -2,483 +2,785 @@ import os
 import sys
 import json
 import time
+import math
 import requests
 import numpy as np
 import pandas as pd
 
-# ============================================================
-# 1. TELEGRAM CONFIGURATION (READS FROM GITHUB SECRETS)
-# ============================================================
-BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
-CHAT_ID = os.getenv("TG_CHAT_ID", "")
+# ================= CONFIG =================
+BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
+STATE_FILE = "cvs_v5_state.json"
 
-# Verified CVS PRO v5 Winning Pairs: (Symbol, Chart TF, Auto HTF)
+# (Symbol, Entry Timeframe, Higher Timeframe)
 PAIRS = [
     ("ETHUSDT", "15m", "1h"),
     ("BTCUSDT", "15m", "1h"),
     ("SOLUSDT", "1h", "4h"),
 ]
 
-STATE_FILE = "cvs_v5_state.json"
+MIN_SCORE = 8          # A+ Sniper minimum score (out of 10)
+MIN_SCORE_GAP = 3      # Long - Short >= 3 (allows L:8 S:5)
+MIN_SL_PCT = 0.0035    # 0.35% minimum SL distance
+MAX_SL_PCT = 0.0350    # 3.50% maximum SL distance
+CANDLE_LIMIT = 400
+
+TF_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "30m": 1_800_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+}
+
+HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
-# ============================================================
-# 2. TELEGRAM & BINANCE PUBLIC DATA HELPERS
-# ============================================================
+# ================= TELEGRAM =================
 def send_telegram(msg: str):
     if not BOT_TOKEN or not CHAT_ID:
         print("[WARN] TG_BOT_TOKEN or TG_CHAT_ID missing.")
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    try:
-        r = requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=15)
-        if r.status_code == 200:
-            print("[OK] Telegram message sent!")
-        else:
-            print("[ERROR] Telegram:", r.text)
-    except Exception as e:
-        print("[ERROR] Telegram exception:", e)
-
-
-def fetch_klines(symbol: str, interval: str, limit: int = 400) -> pd.DataFrame:
-    endpoints = [
-        "https://fapi.binance.com/fapi/v1/klines",
-        "https://data-api.binance.vision/api/v3/klines",
-        "https://api.binance.com/api/v3/klines",
-    ]
-    data = None
-    for url in endpoints:
+    for cid in [x.strip() for x in CHAT_ID.split(",") if x.strip()]:
         try:
-            r = requests.get(url, params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=15)
+            r = requests.post(
+                url,
+                json={"chat_id": cid, "text": msg, "parse_mode": "HTML"},
+                timeout=15,
+            )
             if r.status_code == 200:
-                data = r.json()
-                break
-        except Exception:
-            continue
-
-    if not data:
-        raise RuntimeError(f"Data fetch failed for {symbol} {interval}")
-
-    df = pd.DataFrame(data, columns=[
-        "open_time", "open", "high", "low", "close", "volume",
-        "close_time", "qav", "trades", "tbbav", "tbqav", "ignore"
-    ])
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = df[col].astype(float)
-    df["open_time"] = df["open_time"].astype("int64")
-
-    # Last running (unclosed) candle hata do -> 100% Non-Repainting
-    return df.iloc[:-1].reset_index(drop=True)
+                print(f"[OK] Telegram alert sent to {cid}")
+            else:
+                print(f"[ERROR] Telegram ({cid}): {r.text}")
+        except Exception as e:
+            print(f"[ERROR] Telegram exception ({cid}): {e}")
 
 
-# ============================================================
-# 3. TECHNICAL INDICATORS (PANDAS 3.x SAFE)
-# ============================================================
-def ema(s: pd.Series, n: int) -> pd.Series:
-    return s.ewm(span=n, adjust=False).mean()
-
-
-def rma(s: pd.Series, n: int) -> pd.Series:
-    return s.ewm(alpha=1.0 / n, adjust=False).mean()
-
-
-def calc_tr(df: pd.DataFrame) -> pd.Series:
-    pc = df["close"].shift(1)
-    return pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - pc).abs(),
-        (df["low"] - pc).abs()
-    ], axis=1).max(axis=1)
-
-
-def calc_rsi(close: pd.Series, n: int = 14) -> pd.Series:
-    delta = close.diff()
-    gain = rma(delta.clip(lower=0), n)
-    loss = rma((-delta).clip(lower=0), n)
-    rs = gain / loss.replace(0, np.nan)
-    return (100 - (100 / (1 + rs))).fillna(50.0)
-
-
-def calc_dmi(df: pd.DataFrame, n: int = 14):
-    tr = calc_tr(df)
-    atr_val = rma(tr, n).replace(0, np.nan)
-    up = df["high"].diff()
-    down = -df["low"].diff()
-    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
-    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
-    di_plus = 100.0 * rma(plus_dm, n) / atr_val
-    di_minus = 100.0 * rma(minus_dm, n) / atr_val
-    dx = 100.0 * (di_plus - di_minus).abs() / (di_plus + di_minus).replace(0, np.nan)
-    adx = rma(dx.fillna(0.0), n)
-    return di_plus.fillna(0.0), di_minus.fillna(0.0), adx.fillna(0.0)
-
-
-def calc_supertrend(df: pd.DataFrame, factor: float = 3.0, period: int = 10) -> pd.Series:
-    hl2 = (df["high"] + df["low"]) / 2.0
-    atr_st = rma(calc_tr(df), period)
-    upper = (hl2 + factor * atr_st).to_numpy(copy=True)
-    lower = (hl2 - factor * atr_st).to_numpy(copy=True)
-    close = df["close"].to_numpy(copy=True)
-    direction = np.ones(len(df))
-
-    for i in range(1, len(df)):
-        if not (lower[i] > lower[i - 1] or close[i - 1] < lower[i - 1]):
-            lower[i] = lower[i - 1]
-        if not (upper[i] < upper[i - 1] or close[i - 1] > upper[i - 1]):
-            upper[i] = upper[i - 1]
-
-        if direction[i - 1] == 1:
-            direction[i] = -1 if close[i] > upper[i] else 1
-        else:
-            direction[i] = 1 if close[i] < lower[i] else -1
-    return pd.Series(direction, index=df.index)
-
-
-def calc_daily_vwap(df: pd.DataFrame) -> pd.Series:
-    dates = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.date
-    tp = (df["high"] + df["low"] + df["close"]) / 3.0
-    pv = tp * df["volume"]
-    cum_pv = pv.groupby(dates).cumsum()
-    cum_v = df["volume"].groupby(dates).cumsum().replace(0, np.nan)
-    return cum_pv / cum_v
-
-
-def fmt_px(px: float) -> str:
-    if px >= 1000:
-        return f"{px:.2f}"
-    if px >= 10:
-        return f"{px:.3f}"
-    return f"{px:.4f}"
-
-
-# ============================================================
-# 4. CVS PRO v5 CORE EVALUATION ENGINE
-# ============================================================
+# ================= STATE =================
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
         try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            print(f"[WARN] Could not load state: {e}")
     return {}
 
 
 def save_state(state: dict):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        print(f"[ERROR] Could not save state: {e}")
 
 
-def analyze_pair(symbol: str, tf: str, htf: str, state: dict) -> str:
-    key = f"{symbol}_{tf}"
-    df = fetch_klines(symbol, tf, limit=400)
-    htf_df = fetch_klines(symbol, htf, limit=260)
-    day_df = fetch_klines(symbol, "1d", limit=10)
-    btc_df = htf_df if "BTC" in symbol else fetch_klines("BTCUSDT", htf, limit=120)
+def get_pair_state(state: dict, key: str) -> dict:
+    raw = state.get(key, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "pos": int(raw.get("pos", 0)),
+        "entry": float(raw.get("entry", 0.0)),
+        "sl": float(raw.get("sl", 0.0)),
+        "tp1": float(raw.get("tp1", 0.0)),
+        "tp2": float(raw.get("tp2", 0.0)),
+        "tp3": float(raw.get("tp3", 0.0)),
+        "tp1_hit": bool(raw.get("tp1_hit", False)),
+        "tp2_hit": bool(raw.get("tp2_hit", False)),
+        "last_ts": int(raw.get("last_ts", raw.get("last_bar_time", 0))),
+    }
 
-    last_ts = int(df["open_time"].iloc[-1])
-    c_latest = float(df["close"].iloc[-1])
-    st = state.get(key, {"last_ts": 0, "posDir": 0, "cooldown_left": 0})
-    if st.get("last_ts") == last_ts:
-        msg = f"{symbol} ({tf}): {fmt_px(c_latest)} (Already checked)"
-        print(msg)
-        return msg
 
-    # --- HTF Slope & BTC Correlation ---
-    htf_ema50 = ema(htf_df["close"], 50)
-    htf_ema200 = ema(htf_df["close"], 200)
-    htf_close = htf_df["close"].iloc[-1]
-    htf_e50 = htf_ema50.iloc[-1]
-    htf_e50_prev = htf_ema50.iloc[-4]
-    htf_e200 = htf_ema200.iloc[-1]
+# ================= DATA FETCH (FUTURES FIRST) =================
+def _to_df(rows: list, tf: str) -> pd.DataFrame:
+    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    df["ts"] = df["ts"].astype(np.int64)
 
-    htf_bull = htf_close > htf_e50 and htf_e50 >= htf_e50_prev
-    htf_bear = htf_close < htf_e50 and htf_e50 <= htf_e50_prev
-    htf_strong_bull = htf_bull and htf_e50 > htf_e200
-    htf_strong_bear = htf_bear and htf_e50 < htf_e200
+    # Keep only fully closed candles (non-repainting)
+    now_ms = int(time.time() * 1000)
+    tf_ms = TF_MS[tf]
+    df = df[df["ts"] + tf_ms <= now_ms].reset_index(drop=True)
+    return df
 
-    btc_e50 = ema(btc_df["close"], 50).iloc[-1]
-    btc_bull_ok = ("BTC" in symbol) or (btc_df["close"].iloc[-1] > btc_e50)
-    btc_bear_ok = ("BTC" in symbol) or (btc_df["close"].iloc[-1] < btc_e50)
 
-    prev_day_high = day_df["high"].iloc[-1]
-    prev_day_low = day_df["low"].iloc[-1]
-
-    # --- Chart Indicators ---
-    ema20 = ema(df["close"], 20)
-    ema50 = ema(df["close"], 50)
-    ema200 = ema(df["close"], 200)
-    tr = calc_tr(df)
-    atr = rma(tr, 14)
-    rsi = calc_rsi(df["close"], 14)
-    macd_line = ema(df["close"], 12) - ema(df["close"], 26)
-    macd_hist = macd_line - ema(macd_line, 9)
-    di_plus, di_minus, adx = calc_dmi(df, 14)
-    st_dir = calc_supertrend(df, 3.0, 10)
-    vwap = calc_daily_vwap(df).fillna(ema50)
-
-    vol_avg = df["volume"].rolling(20).mean()
-    rel_vol = (df["volume"] / vol_avg.replace(0, np.nan)).fillna(1.0)
-
-    atr_sum = tr.rolling(14).sum()
-    chop_rng = (df["high"].rolling(14).max() - df["low"].rolling(14).min()).replace(0, np.nan)
-    chop = (100.0 * np.log10(atr_sum / chop_rng) / np.log10(14.0)).fillna(50.0)
-
-    bb_dev = df["close"].rolling(20).std(ddof=0) * 2.0
-    kc_rng = rma(tr, 20) * 1.5
-    in_squeeze = bb_dev < kc_rng
-    squeeze_fire = bool(in_squeeze.iloc[-2] and not in_squeeze.iloc[-1])
-
-    # --- Active Trade Management ---
-    c = float(df["close"].iloc[-1])
-    h = float(df["high"].iloc[-1])
-    l = float(df["low"].iloc[-1])
-    o = float(df["open"].iloc[-1])
-    cur_atr = float(atr.iloc[-1])
-    fee_buf = (0.05 * 2.5) / 100.0
-
-    if st["posDir"] == 1:
-        if l <= st["slPx"]:
-            send_telegram(f"🔴 <b>CVS v5 LONG CLOSED</b> | {symbol} ({tf})\nExit: <code>{fmt_px(st['slPx'])}</code>")
-            st["posDir"] = 0
-            st["cooldown_left"] = 4
-        else:
-            if not st["hitTP1"] and h >= st["tp1Px"]:
-                st["hitTP1"] = True
-                st["slPx"] = max(st["slPx"], st["entryPx"] * (1.0 + fee_buf))
-                send_telegram(f"🟢 <b>CVS v5 LONG TP1 HIT</b> | {symbol} ({tf})\n40% Book karo | SL Breakeven: <code>{fmt_px(st['slPx'])}</code>")
-            if st["hitTP1"] and not st["hitTP2"] and h >= st["tp2Px"]:
-                st["hitTP2"] = True
-                st["slPx"] = max(st["slPx"], st["entryPx"] + st["stopDist"])
-                send_telegram(f"🟢 <b>CVS v5 LONG TP2 HIT</b> | {symbol} ({tf})\n30% aur Book karo | SL Lock +1R: <code>{fmt_px(st['slPx'])}</code>")
-            if h >= st["tp3Px"]:
-                send_telegram(f"🏆 <b>CVS v5 LONG TP3 FULL TARGET</b> | {symbol} ({tf})\nTarget: <code>{fmt_px(st['tp3Px'])}</code>")
-                st["posDir"] = 0
-                st["cooldown_left"] = 4
-            elif st["hitTP2"]:
-                st["slPx"] = max(st["slPx"], c - cur_atr * 2.2)
-
-    elif st["posDir"] == -1:
-        if h >= st["slPx"]:
-            send_telegram(f"🔴 <b>CVS v5 SHORT CLOSED</b> | {symbol} ({tf})\nExit: <code>{fmt_px(st['slPx'])}</code>")
-            st["posDir"] = 0
-            st["cooldown_left"] = 4
-        else:
-            if not st["hitTP1"] and l <= st["tp1Px"]:
-                st["hitTP1"] = True
-                st["slPx"] = min(st["slPx"], st["entryPx"] * (1.0 - fee_buf))
-                send_telegram(f"🟢 <b>CVS v5 SHORT TP1 HIT</b> | {symbol} ({tf})\n40% Book karo | SL Breakeven: <code>{fmt_px(st['slPx'])}</code>")
-            if st["hitTP1"] and not st["hitTP2"] and l <= st["tp2Px"]:
-                st["hitTP2"] = True
-                st["slPx"] = min(st["slPx"], st["entryPx"] - st["stopDist"])
-                send_telegram(f"🟢 <b>CVS v5 SHORT TP2 HIT</b> | {symbol} ({tf})\n30% aur Book karo | SL Lock +1R: <code>{fmt_px(st['slPx'])}</code>")
-            if l <= st["tp3Px"]:
-                send_telegram(f"🏆 <b>CVS v5 SHORT TP3 FULL TARGET</b> | {symbol} ({tf})\nTarget: <code>{fmt_px(st['tp3Px'])}</code>")
-                st["posDir"] = 0
-                st["cooldown_left"] = 4
-            elif st["hitTP2"]:
-                st["slPx"] = min(st["slPx"], c + cur_atr * 2.2)
-
-    elif st.get("cooldown_left", 0) > 0:
-        st["cooldown_left"] -= 1
-
-    # --- SMC, Pivots, OB, FVG, Divergence, News Shield ---
-    swing_high = swing_low = np.nan
-    bull_ob_top = bull_ob_bot = bear_ob_top = bear_ob_bot = np.nan
-    bull_fvg_top = bull_fvg_bot = bear_fvg_top = bear_fvg_bot = np.nan
-    prev_p_low = prev_r_low = prev_p_high = prev_r_high = np.nan
-    last_bull_div = last_bear_div = last_spike = -999
-
-    highs = df["high"].to_numpy()
-    lows = df["low"].to_numpy()
-    opens = df["open"].to_numpy()
-    closes = df["close"].to_numpy()
-    atrs = atr.to_numpy()
-    rvols = rel_vol.to_numpy()
-    rsis = rsi.to_numpy()
-    n_bars = len(df)
-    plen = 5
-
-    for idx in range(10, n_bars):
-        cr = highs[idx] - lows[idx]
-        cb = abs(closes[idx] - opens[idx])
-        if atrs[idx] > 0 and (cr > atrs[idx] * 3.0 or rvols[idx] > 4.5):
-            last_spike = idx
-
-        p_idx = idx - plen
-        if p_idx >= plen:
-            win_h = highs[p_idx - plen : p_idx + plen + 1]
-            win_l = lows[p_idx - plen : p_idx + plen + 1]
-            if highs[p_idx] == np.max(win_h):
-                swing_high = highs[p_idx]
-                if not np.isnan(prev_p_high) and swing_high > prev_p_high and rsis[p_idx] < prev_r_high:
-                    last_bear_div = idx
-                prev_p_high, prev_r_high = swing_high, rsis[p_idx]
-            if lows[p_idx] == np.min(win_l):
-                swing_low = lows[p_idx]
-                if not np.isnan(prev_p_low) and swing_low < prev_p_low and rsis[p_idx] > prev_r_low:
-                    last_bull_div = idx
-                prev_p_low, prev_r_low = swing_low, rsis[p_idx]
-
-        vol_ok = rvols[idx] >= 1.05
-        if closes[idx] > opens[idx] and cb > atrs[idx] * 1.2 and vol_ok:
-            for k in (1, 2, 3):
-                if closes[idx - k] < opens[idx - k]:
-                    bull_ob_top, bull_ob_bot = highs[idx - k], lows[idx - k]
-                    break
-        if closes[idx] < opens[idx] and cb > atrs[idx] * 1.2 and vol_ok:
-            for k in (1, 2, 3):
-                if closes[idx - k] > opens[idx - k]:
-                    bear_ob_top, bear_ob_bot = highs[idx - k], lows[idx - k]
-                    break
-        if not np.isnan(bull_ob_bot) and closes[idx] < bull_ob_bot:
-            bull_ob_top = bull_ob_bot = np.nan
-        if not np.isnan(bear_ob_top) and closes[idx] > bear_ob_top:
-            bear_ob_top = bear_ob_bot = np.nan
-
-        if lows[idx] > highs[idx - 2] and (lows[idx] - highs[idx - 2]) > atrs[idx] * 0.25:
-            bull_fvg_top, bull_fvg_bot = lows[idx], highs[idx - 2]
-        if highs[idx] < lows[idx - 2] and (lows[idx - 2] - highs[idx]) > atrs[idx] * 0.25:
-            bear_fvg_top, bear_fvg_bot = lows[idx - 2], highs[idx]
-        if not np.isnan(bull_fvg_bot) and closes[idx] < bull_fvg_bot:
-            bull_fvg_top = bull_fvg_bot = np.nan
-        if not np.isnan(bear_fvg_top) and closes[idx] > bear_fvg_top:
-            bear_fvg_top = bear_fvg_bot = np.nan
-
-    # --- 10-Point A+ Sniper Scoring (>= 8/10) ---
-    i = n_bars - 1
-    news_safe = (i - last_spike) > 6
-    not_choppy = chop.iloc[i] <= 56.0
-    not_overext = (abs(c - ema20.iloc[i]) / cur_atr) <= 1.6 if cur_atr > 0 else False
-
-    st_bull = st_dir.iloc[i] < 0
-    st_bear = st_dir.iloc[i] > 0
-    trend_bull = ema20.iloc[i] > ema50.iloc[i] and (c > ema200.iloc[i] or st_bull)
-    trend_bear = ema20.iloc[i] < ema50.iloc[i] and (c < ema200.iloc[i] or st_bear)
-
-    is_trending = adx.iloc[i] >= 18.0
-    regime_bull = is_trending and di_plus.iloc[i] > di_minus.iloc[i]
-    regime_bear = is_trending and di_minus.iloc[i] > di_plus.iloc[i]
-
-    rsi_bull = 40.0 <= rsi.iloc[i] <= 64.0
-    rsi_bear = 36.0 <= rsi.iloc[i] <= 60.0
-    mom_bull = macd_hist.iloc[i] >= macd_hist.iloc[i - 1] or rsi.iloc[i] > rsi.iloc[i - 1]
-    mom_bear = macd_hist.iloc[i] <= macd_hist.iloc[i - 1] or rsi.iloc[i] < rsi.iloc[i - 1]
-
-    c_rng = h - l
-    buy_press = (c - l) / c_rng if c_rng > 0 else 0.5
-    sell_press = (h - c) / c_rng if c_rng > 0 else 0.5
-    vol_ok_now = rel_vol.iloc[i] >= 1.05
-    bull_flow = vol_ok_now and buy_press >= 0.55
-    bear_flow = vol_ok_now and sell_press >= 0.55
-
-    sweep_bull = (not np.isnan(swing_low)) and l < swing_low and c > swing_low and c > o
-    sweep_bear = (not np.isnan(swing_high)) and h > swing_high and c < swing_high and c < o
-    pdl_sweep = l < prev_day_low and c > prev_day_low and c > o
-    pdh_sweep = h > prev_day_high and c < prev_day_high and c < o
-
-    rng_h20 = df["high"].iloc[-21:-1].max()
-    rng_l20 = df["low"].iloc[-21:-1].min()
-    wyckoff_spring = l < rng_l20 and c > rng_l20 and c > o and vol_ok_now
-    wyckoff_upth = h > rng_h20 and c < rng_h20 and c < o and vol_ok_now
-
-    in_bull_ob = (not np.isnan(bull_ob_top)) and l <= bull_ob_top and c >= bull_ob_bot
-    in_bear_ob = (not np.isnan(bear_ob_top)) and h >= bear_ob_bot and c <= bear_ob_top
-    in_bull_fvg = (not np.isnan(bull_fvg_top)) and l <= bull_fvg_top and c >= bull_fvg_bot
-    in_bear_fvg = (not np.isnan(bear_fvg_top)) and h >= bear_fvg_bot and c <= bear_fvg_top
-
-    eq = (swing_high + swing_low) * 0.5 if (not np.isnan(swing_high) and not np.isnan(swing_low)) else np.nan
-    in_discount = (not np.isnan(eq)) and c <= eq
-    in_premium = (not np.isnan(eq)) and c >= eq
-    recent_b_div = (i - last_bull_div) <= 10
-    recent_s_div = (i - last_bear_div) <= 10
-
-    had_red_dip = any(closes[i - k] < opens[i - k] for k in (1, 2, 3))
-    had_green_rally = any(closes[i - k] > opens[i - k] for k in (1, 2, 3))
-    touch_l = (l <= ema20.iloc[i]) or (lows[i - 1] <= ema20.iloc[i - 1]) or (l <= ema50.iloc[i]) or (l <= vwap.iloc[i])
-    touch_s = (h >= ema20.iloc[i]) or (highs[i - 1] >= ema20.iloc[i - 1]) or (h >= ema50.iloc[i]) or (h >= vwap.iloc[i])
-
-    smc_l = in_bull_ob or in_bull_fvg or sweep_bull or pdl_sweep or wyckoff_spring
-    smc_s = in_bear_ob or in_bear_fvg or sweep_bear or pdh_sweep or wyckoff_upth
-    pb_l = (touch_l and had_red_dip) or smc_l
-    pb_s = (touch_s and had_green_rally) or smc_s
-
-    bull_engulf = c > o and closes[i - 1] < opens[i - 1] and c >= opens[i - 1] and o <= closes[i - 1]
-    bear_engulf = c < o and closes[i - 1] > opens[i - 1] and c <= opens[i - 1] and o >= closes[i - 1]
-    bull_resume = (c > o and c > highs[i - 1] and c > ema20.iloc[i] and buy_press >= 0.55) or bull_engulf or sweep_bull or pdl_sweep or wyckoff_spring
-    bear_resume = (c < o and c < lows[i - 1] and c < ema20.iloc[i] and sell_press >= 0.55) or bear_engulf or sweep_bear or pdh_sweep or wyckoff_upth
-
-    long_score = (
-        (2 if htf_strong_bull else 1 if htf_bull else 0)
-        + int(trend_bull) + int(c > vwap.iloc[i]) + int(regime_bull and not_choppy)
-        + int(rsi_bull and mom_bull) + int(bull_flow) + int(pb_l) + int(smc_l)
-        + int(in_discount or recent_b_div or squeeze_fire)
+def _fetch_binance(url: str, sym: str, tf: str, limit: int) -> pd.DataFrame:
+    r = requests.get(
+        url,
+        params={"symbol": sym, "interval": tf, "limit": limit},
+        headers=HEADERS,
+        timeout=10,
     )
-    short_score = (
-        (2 if htf_strong_bear else 1 if htf_bear else 0)
-        + int(trend_bear) + int(c < vwap.iloc[i]) + int(regime_bear and not_choppy)
-        + int(rsi_bear and mom_bear) + int(bear_flow) + int(pb_s) + int(smc_s)
-        + int(in_premium or recent_s_div or squeeze_fire)
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    data = r.json()
+    if not isinstance(data, list) or len(data) < 220:
+        raise RuntimeError("Insufficient bars")
+    rows = [
+        [int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])]
+        for x in data
+    ]
+    return _to_df(rows, tf)
+
+
+def _fetch_gate_futures(sym: str, tf: str, limit: int) -> pd.DataFrame:
+    contract = sym.replace("USDT", "_USDT")
+    url = "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
+    r = requests.get(
+        url,
+        params={"contract": contract, "interval": tf, "limit": limit},
+        headers=HEADERS,
+        timeout=10,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    data = r.json()
+    if not isinstance(data, list) or len(data) < 220:
+        raise RuntimeError("Insufficient bars")
+    rows = [
+        [
+            int(x["t"]) * 1000,
+            float(x["o"]),
+            float(x["h"]),
+            float(x["l"]),
+            float(x["c"]),
+            float(x.get("v", 0.0)),
+        ]
+        for x in data
+    ]
+    return _to_df(rows, tf)
+
+
+def _fetch_okx_futures(sym: str, tf: str, limit: int) -> pd.DataFrame:
+    inst = sym.replace("USDT", "-USDT-SWAP")
+    bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1H", "4h": "4H"}
+    bar = bar_map[tf]
+    url = "https://www.okx.com/api/v5/market/candles"
+
+    all_rows = []
+    after_ts = None
+    for _ in range(2):
+        params = {"instId": inst, "bar": bar, "limit": "300"}
+        if after_ts is not None:
+            params["after"] = str(after_ts)
+        r = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        payload = r.json()
+        data = payload.get("data", [])
+        if not data:
+            break
+        for x in data:
+            all_rows.append(
+                [int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])]
+            )
+        after_ts = int(data[-1][0])
+        if len(all_rows) >= limit:
+            break
+
+    if len(all_rows) < 220:
+        raise RuntimeError("Insufficient bars")
+    return _to_df(all_rows, tf)
+
+
+def fetch_klines(sym: str, tf: str, limit: int = CANDLE_LIMIT) -> tuple[pd.DataFrame, str]:
+    sources = [
+        ("BIN-F", lambda: _fetch_binance("https://fapi.binance.com/fapi/v1/klines", sym, tf, limit)),
+        ("GATE-F", lambda: _fetch_gate_futures(sym, tf, limit)),
+        ("OKX-F", lambda: _fetch_okx_futures(sym, tf, limit)),
+        ("SPOT", lambda: _fetch_binance("https://data-api.binance.vision/api/v3/klines", sym, tf, limit)),
+    ]
+    last_err = None
+    for name, fn in sources:
+        try:
+            df = fn()
+            if len(df) >= 220:
+                return df, name
+        except Exception as e:
+            last_err = f"{name}:{e}"
+    raise RuntimeError(f"All feeds failed for {sym} {tf} ({last_err})")
+
+
+# ================= INDICATORS (PANDAS 3.x SAFE) =================
+def calc_ema(series: pd.Series, length: int) -> pd.Series:
+    return series.ewm(span=length, adjust=False).mean()
+
+
+def calc_rma(series: pd.Series, length: int) -> pd.Series:
+    return series.ewm(alpha=1.0 / length, adjust=False).mean()
+
+
+def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    h = df["high"]
+    l = df["low"]
+    c = df["close"]
+    o = df["open"]
+    v = df["volume"]
+    prev_c = c.shift(1)
+
+    # EMAs
+    df["ema20"] = calc_ema(c, 20)
+    df["ema50"] = calc_ema(c, 50)
+    df["ema200"] = calc_ema(c, 200)
+
+    # True Range & ATR (14)
+    tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    df["tr"] = tr
+    df["atr"] = calc_rma(tr, 14)
+
+    # RSI (14)
+    delta = c.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = calc_rma(gain, 14)
+    avg_loss = calc_rma(loss, 14)
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    df["rsi"] = (100.0 - (100.0 / (1.0 + rs))).fillna(100.0)
+
+    # MACD (12, 26, 9)
+    macd_line = calc_ema(c, 12) - calc_ema(c, 26)
+    macd_sig = calc_ema(macd_line, 9)
+    df["macd_hist"] = macd_line - macd_sig
+
+    # ADX (14)
+    up_move = h.diff()
+    down_move = -l.diff()
+    plus_dm = pd.Series(
+        np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=df.index
+    )
+    minus_dm = pd.Series(
+        np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=df.index
+    )
+    tr14 = calc_rma(tr, 14).replace(0.0, np.nan)
+    plus_di = 100.0 * calc_rma(plus_dm, 14) / tr14
+    minus_di = 100.0 * calc_rma(minus_dm, 14) / tr14
+    di_sum = (plus_di + minus_di).replace(0.0, np.nan)
+    dx = (100.0 * (plus_di - minus_di).abs() / di_sum).fillna(0.0)
+    df["adx"] = calc_rma(dx, 14)
+
+    # Choppiness Index (14)
+    tr_sum = tr.rolling(14).sum()
+    hh14 = h.rolling(14).max()
+    ll14 = l.rolling(14).min()
+    hl_range = (hh14 - ll14).replace(0.0, np.nan)
+    ratio = (tr_sum / hl_range).clip(lower=1e-9)
+    df["chop"] = (100.0 * np.log10(ratio) / math.log10(14.0)).fillna(50.0)
+
+    # Session VWAP (Daily UTC Anchor)
+    tp = (h + l + c) / 3.0
+    dates = pd.to_datetime(df["ts"], unit="ms", utc=True).dt.date
+    pv_cum = (tp * v).groupby(dates).cumsum()
+    v_cum = v.groupby(dates).cumsum().replace(0.0, np.nan)
+    df["vwap"] = (pv_cum / v_cum).ffill().fillna(c)
+
+    # Relative Volume
+    vol_sma = v.rolling(20).mean().replace(0.0, np.nan)
+    df["rel_vol"] = (v / vol_sma).fillna(1.0)
+
+    # Supertrend (10, 3.0)
+    atr10 = calc_rma(tr, 10).to_numpy()
+    hl2 = ((h + l) / 2.0).to_numpy()
+    c_arr = c.to_numpy()
+    n = len(df)
+    upper = hl2 + 3.0 * atr10
+    lower = hl2 - 3.0 * atr10
+    st_dir = np.ones(n, dtype=int)
+    final_up = upper.copy()
+    final_dn = lower.copy()
+
+    for i in range(1, n):
+        final_up[i] = upper[i] if (upper[i] < final_up[i - 1] or c_arr[i - 1] > final_up[i - 1]) else final_up[i - 1]
+        final_dn[i] = lower[i] if (lower[i] > final_dn[i - 1] or c_arr[i - 1] < final_dn[i - 1]) else final_dn[i - 1]
+        if st_dir[i - 1] == -1 and c_arr[i] > final_up[i]:
+            st_dir[i] = 1
+        elif st_dir[i - 1] == 1 and c_arr[i] < final_dn[i]:
+            st_dir[i] = -1
+        else:
+            st_dir[i] = st_dir[i - 1]
+
+    df["st_dir"] = st_dir
+    df["body"] = (c - o).abs()
+    df["bar_range"] = (h - l).replace(0.0, np.nan)
+    return df
+
+
+def get_htf_bias(htf_df: pd.DataFrame, htf_tf: str, target_close_ts: int) -> tuple[int, bool, bool]:
+    """Returns (htf_bias: 1/-1/0, htf_bull_slope, htf_bear_slope) at target_close_ts."""
+    htf_ms = TF_MS[htf_tf]
+    valid = htf_df[htf_df["ts"] + htf_ms <= target_close_ts]
+    if len(valid) < 5:
+        valid = htf_df
+    idx = len(valid) - 1
+    row = valid.iloc[idx]
+    prev = valid.iloc[idx - 1]
+    prev2 = valid.iloc[idx - 2]
+
+    bull_slope = (row["ema20"] > prev["ema20"]) and (row["ema20"] > prev2["ema20"])
+    bear_slope = (row["ema20"] < prev["ema20"]) and (row["ema20"] < prev2["ema20"])
+
+    if row["close"] > row["ema50"] and row["ema20"] >= row["ema50"]:
+        return 1, bull_slope, bear_slope
+    if row["close"] < row["ema50"] and row["ema20"] <= row["ema50"]:
+        return -1, bull_slope, bear_slope
+    return 0, bull_slope, bear_slope
+
+
+def fmt_price(price: float) -> str:
+    if price >= 1000:
+        return f"{price:.2f}"
+    if price >= 10:
+        return f"{price:.3f}"
+    return f"{price:.4f}"
+
+
+# ================= CORE EVALUATION =================
+def evaluate_bar(
+    df: pd.DataFrame,
+    i: int,
+    htf_df: pd.DataFrame,
+    htf_tf: str,
+    tf: str,
+    btc_bias: int,
+    is_btc: bool,
+) -> dict:
+    row = df.iloc[i]
+    prev = df.iloc[i - 1]
+    prev2 = df.iloc[i - 2]
+
+    c = float(row["close"])
+    o = float(row["open"])
+    h = float(row["high"])
+    l = float(row["low"])
+    atr = float(row["atr"])
+    ema20 = float(row["ema20"])
+    ema50 = float(row["ema50"])
+    ema200 = float(row["ema200"])
+    vwap = float(row["vwap"])
+    adx = float(row["adx"])
+    chop = float(row["chop"])
+    rsi = float(row["rsi"])
+    macd_h = float(row["macd_hist"])
+    prev_macd_h = float(prev["macd_hist"])
+    rel_vol = float(row["rel_vol"])
+    st_dir = int(row["st_dir"])
+
+    bar_close_ts = int(row["ts"]) + TF_MS[tf]
+    htf_bias, htf_bull_slope, htf_bear_slope = get_htf_bias(htf_df, htf_tf, bar_close_ts)
+
+    # Pullback check (last 3 bars touched EMA20, EMA50, or VWAP within 0.35 ATR)
+    recent = df.iloc[i - 2 : i + 1]
+    bull_pullback = bool(
+        ((recent["low"] <= recent["ema20"] + 0.35 * recent["atr"]) & (recent["close"] >= recent["ema50"] - 0.5 * recent["atr"])).any()
+        or ((recent["low"] <= recent["vwap"] + 0.35 * recent["atr"]) & (c >= vwap)).any()
+    )
+    bear_pullback = bool(
+        ((recent["high"] >= recent["ema20"] - 0.35 * recent["atr"]) & (recent["close"] <= recent["ema50"] + 0.5 * recent["atr"])).any()
+        or ((recent["high"] >= recent["vwap"] - 0.35 * recent["atr"]) & (c <= vwap)).any()
     )
 
-    # --- Wick-Proof 10-Bar Swing SL & Signal Trigger ---
-    base_stop = cur_atr * 2.0
-    sw_l = float(df["low"].iloc[-10:].min()) - cur_atr * 0.45
-    sw_h = float(df["high"].iloc[-10:].max()) + cur_atr * 0.45
-    stop_l = max(base_stop, min(c - sw_l, cur_atr * 3.2))
-    stop_s = max(base_stop, min(sw_h - c, cur_atr * 3.2))
+    # SMC Confluence: Liquidity Sweep / FVG / Engulfing
+    swing_low_5 = float(df["low"].iloc[i - 6 : i - 1].min())
+    swing_high_5 = float(df["high"].iloc[i - 6 : i - 1].max())
+    bull_sweep = (l < swing_low_5 and c > swing_low_5) or (float(prev["low"]) < swing_low_5 and c > float(prev["high"]))
+    bear_sweep = (h > swing_high_5 and c < swing_high_5) or (float(prev["high"]) > swing_high_5 and c < float(prev["low"]))
+    bull_fvg = float(df["low"].iloc[i - 1]) > float(df["high"].iloc[i - 3]) or l > float(prev2["high"])
+    bear_fvg = float(df["high"].iloc[i - 1]) < float(df["low"].iloc[i - 3]) or h < float(prev2["low"])
+    bull_engulf = (c > o) and (float(prev["close"]) < float(prev["open"])) and (c >= float(prev["open"]))
+    bear_engulf = (c < o) and (float(prev["close"]) > float(prev["open"])) and (c <= float(prev["open"]))
 
-    stop_pct_l = (stop_l / c) * 100.0
-    stop_pct_s = (stop_s / c) * 100.0
-    valid_l = 0.40 <= stop_pct_l <= 4.50
-    valid_s = 0.40 <= stop_pct_s <= 4.50
+    bull_smc = bull_sweep or bull_fvg or bull_engulf
+    bear_smc = bear_sweep or bear_fvg or bear_engulf
 
-    cd_ok = st.get("cooldown_left", 0) == 0
-    new_long = st["posDir"] == 0 and cd_ok and news_safe and valid_l and htf_bull and btc_bull_ok and trend_bull and not_choppy and not_overext and rsi_bull and pb_l and bull_resume and long_score >= 8
-    new_short = st["posDir"] == 0 and (not new_long) and cd_ok and news_safe and valid_s and htf_bear and btc_bear_ok and trend_bear and not_choppy and not_overext and rsi_bear and pb_s and bear_resume and short_score >= 8
+    # Regime
+    trending_regime = (adx >= 18.0) and (chop <= 56.0)
 
-    if new_long:
-        sl, tp1, tp2, tp3 = c - stop_l, c + stop_l * 1.5, c + stop_l * 2.5, c + stop_l * 4.0
-        grade = "A++ ULTRA" if long_score >= 9 else "A+ SNIPER"
-        st.update({"posDir": 1, "entryPx": c, "stopDist": stop_l, "slPx": sl, "tp1Px": tp1, "tp2Px": tp2, "tp3Px": tp3, "hitTP1": False, "hitTP2": False})
+    # 10-Point Scoring
+    long_score = 0
+    if c > ema20 and ema20 > ema50:
+        long_score += 1
+    if c > ema200:
+        long_score += 1
+    if st_dir == 1:
+        long_score += 1
+    if c > vwap:
+        long_score += 1
+    if htf_bias == 1 or (htf_bull_slope and c > ema50):
+        long_score += 1
+    if trending_regime:
+        long_score += 1
+    if rsi > 50.0 and (macd_h > 0.0 or macd_h > prev_macd_h):
+        long_score += 1
+    if rel_vol >= 1.0 or (c > o and (c - l) > 0.6 * max(h - l, 1e-9)):
+        long_score += 1
+    if bull_pullback:
+        long_score += 1
+    if bull_smc:
+        long_score += 1
+
+    short_score = 0
+    if c < ema20 and ema20 < ema50:
+        short_score += 1
+    if c < ema200:
+        short_score += 1
+    if st_dir == -1:
+        short_score += 1
+    if c < vwap:
+        short_score += 1
+    if htf_bias == -1 or (htf_bear_slope and c < ema50):
+        short_score += 1
+    if trending_regime:
+        short_score += 1
+    if rsi < 50.0 and (macd_h < 0.0 or macd_h < prev_macd_h):
+        short_score += 1
+    if rel_vol >= 1.0 or (c < o and (h - c) > 0.6 * max(h - l, 1e-9)):
+        short_score += 1
+    if bear_pullback:
+        short_score += 1
+    if bear_smc:
+        short_score += 1
+
+    # Hard Safety Gates
+    bar_rng = max(h - l, 1e-9)
+    bull_resume = (c > o) and (c > float(prev["high"]) or ((c - l) / bar_rng >= 0.55 and c > ema20))
+    bear_resume = (c < o) and (c < float(prev["low"]) or ((h - c) / bar_rng >= 0.55 and c < ema20))
+
+    # News Shield: check if any of last 3 candles had extreme spike (> 3.2x ATR)
+    recent_3 = df.iloc[i - 2 : i + 1]
+    spike_hit = bool(((recent_3["high"] - recent_3["low"]) > (3.2 * recent_3["atr"])).any())
+    news_safe = not spike_hit
+
+    not_overext_long = (c - ema20) <= (1.85 * atr)
+    not_overext_short = (ema20 - c) <= (1.85 * atr)
+
+    rsi_long_ok = 38.0 <= rsi <= 68.0
+    rsi_short_ok = 32.0 <= rsi <= 62.0
+
+    btc_long_ok = is_btc or (btc_bias >= 0)
+    btc_short_ok = is_btc or (btc_bias <= 0)
+
+    # SL calculation (Swing + ATR blend)
+    swing_low_10 = float(df["low"].iloc[i - 10 : i + 1].min())
+    swing_high_10 = float(df["high"].iloc[i - 10 : i + 1].max())
+    raw_long_sl = min(swing_low_10 - 0.25 * atr, c - 1.5 * atr)
+    raw_short_sl = max(swing_high_10 + 0.25 * atr, c + 1.5 * atr)
+
+    long_sl_pct = (c - raw_long_sl) / c
+    short_sl_pct = (raw_short_sl - c) / c
+    long_sl_ok = MIN_SL_PCT <= long_sl_pct <= MAX_SL_PCT
+    short_sl_ok = MIN_SL_PCT <= short_sl_pct <= MAX_SL_PCT
+
+    # Check Long Blocks
+    long_blocks = []
+    if long_score < MIN_SCORE:
+        long_blocks.append(f"score<{MIN_SCORE}")
+    if (long_score - short_score) < MIN_SCORE_GAP:
+        long_blocks.append("opp_gap")
+    if not bull_resume:
+        long_blocks.append("no_resume")
+    if not bull_pullback:
+        long_blocks.append("no_pullback")
+    if not rsi_long_ok:
+        long_blocks.append(f"rsi({rsi:.1f})")
+    if not not_overext_long:
+        long_blocks.append("overext")
+    if not news_safe:
+        long_blocks.append("news_shield")
+    if not btc_long_ok:
+        long_blocks.append("btc_bear")
+    if not long_sl_ok:
+        long_blocks.append(f"sl_pct({long_sl_pct*100:.2f}%)")
+
+    # Check Short Blocks
+    short_blocks = []
+    if short_score < MIN_SCORE:
+        short_blocks.append(f"score<{MIN_SCORE}")
+    if (short_score - long_score) < MIN_SCORE_GAP:
+        short_blocks.append("opp_gap")
+    if not bear_resume:
+        short_blocks.append("no_resume")
+    if not bear_pullback:
+        short_blocks.append("no_pullback")
+    if not rsi_short_ok:
+        short_blocks.append(f"rsi({rsi:.1f})")
+    if not not_overext_short:
+        short_blocks.append("overext")
+    if not news_safe:
+        short_blocks.append("news_shield")
+    if not btc_short_ok:
+        short_blocks.append("btc_bull")
+    if not short_sl_ok:
+        short_blocks.append(f"sl_pct({short_sl_pct*100:.2f}%)")
+
+    long_signal = len(long_blocks) == 0
+    short_signal = len(short_blocks) == 0
+
+    return {
+        "ts": int(row["ts"]),
+        "close": c,
+        "high": h,
+        "low": l,
+        "adx": adx,
+        "chop": chop,
+        "rsi": rsi,
+        "rel_vol": rel_vol,
+        "long_score": long_score,
+        "short_score": short_score,
+        "long_signal": long_signal,
+        "short_signal": short_signal,
+        "long_sl": raw_long_sl,
+        "short_sl": raw_short_sl,
+        "long_blocks": long_blocks,
+        "short_blocks": short_blocks,
+    }
+
+
+def manage_active_trade(sym: str, tf: str, st: dict, bar: dict):
+    pos = st["pos"]
+    if pos == 0:
+        return
+
+    h = bar["high"]
+    l = bar["low"]
+    c = bar["close"]
+
+    if pos == 1:
+        # Check SL first (conservative)
+        if l <= st["sl"]:
+            reason = "BREAKEVEN / TRAIL SL HIT" if st["tp1_hit"] else "STOP LOSS HIT"
+            emoji = "🛡️" if st["tp1_hit"] else "🛑"
+            send_telegram(
+                f"{emoji} <b>{sym} ({tf}) — LONG {reason}</b>\n"
+                f"Entry: <code>{fmt_price(st['entry'])}</code>\n"
+                f"Exit: <code>{fmt_price(st['sl'])}</code>"
+            )
+            st["pos"] = 0
+            st["tp1_hit"] = False
+            st["tp2_hit"] = False
+            return
+
+        if h >= st["tp3"]:
+            send_telegram(
+                f"🏆 <b>{sym} ({tf}) — LONG TP3 HIT (4.0R) — CLOSED</b>\n"
+                f"Entry: <code>{fmt_price(st['entry'])}</code> | TP3: <code>{fmt_price(st['tp3'])}</code>"
+            )
+            st["pos"] = 0
+            st["tp1_hit"] = False
+            st["tp2_hit"] = False
+            return
+
+        if (not st["tp2_hit"]) and h >= st["tp2"]:
+            st["tp2_hit"] = True
+            st["tp1_hit"] = True
+            st["sl"] = st["tp1"]
+            send_telegram(
+                f"🎯 <b>{sym} ({tf}) — LONG TP2 HIT (2.5R)</b>\n"
+                f"Price: <code>{fmt_price(c)}</code>\n"
+                f"SL Trailed to TP1: <code>{fmt_price(st['sl'])}</code>"
+            )
+        elif (not st["tp1_hit"]) and h >= st["tp1"]:
+            st["tp1_hit"] = True
+            st["sl"] = st["entry"]
+            send_telegram(
+                f"✅ <b>{sym} ({tf}) — LONG TP1 HIT (1.5R)</b>\n"
+                f"Price: <code>{fmt_price(c)}</code>\n"
+                f"SL Moved to Breakeven: <code>{fmt_price(st['sl'])}</code>"
+            )
+
+    elif pos == -1:
+        if h >= st["sl"]:
+            reason = "BREAKEVEN / TRAIL SL HIT" if st["tp1_hit"] else "STOP LOSS HIT"
+            emoji = "🛡️" if st["tp1_hit"] else "🛑"
+            send_telegram(
+                f"{emoji} <b>{sym} ({tf}) — SHORT {reason}</b>\n"
+                f"Entry: <code>{fmt_price(st['entry'])}</code>\n"
+                f"Exit: <code>{fmt_price(st['sl'])}</code>"
+            )
+            st["pos"] = 0
+            st["tp1_hit"] = False
+            st["tp2_hit"] = False
+            return
+
+        if l <= st["tp3"]:
+            send_telegram(
+                f"🏆 <b>{sym} ({tf}) — SHORT TP3 HIT (4.0R) — CLOSED</b>\n"
+                f"Entry: <code>{fmt_price(st['entry'])}</code> | TP3: <code>{fmt_price(st['tp3'])}</code>"
+            )
+            st["pos"] = 0
+            st["tp1_hit"] = False
+            st["tp2_hit"] = False
+            return
+
+        if (not st["tp2_hit"]) and l <= st["tp2"]:
+            st["tp2_hit"] = True
+            st["tp1_hit"] = True
+            st["sl"] = st["tp1"]
+            send_telegram(
+                f"🎯 <b>{sym} ({tf}) — SHORT TP2 HIT (2.5R)</b>\n"
+                f"Price: <code>{fmt_price(c)}</code>\n"
+                f"SL Trailed to TP1: <code>{fmt_price(st['sl'])}</code>"
+            )
+        elif (not st["tp1_hit"]) and l <= st["tp1"]:
+            st["tp1_hit"] = True
+            st["sl"] = st["entry"]
+            send_telegram(
+                f"✅ <b>{sym} ({tf}) — SHORT TP1 HIT (1.5R)</b>\n"
+                f"Price: <code>{fmt_price(c)}</code>\n"
+                f"SL Moved to Breakeven: <code>{fmt_price(st['sl'])}</code>"
+            )
+
+
+def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
+    c = bar["close"]
+
+    if bar["long_signal"] and st["pos"] != 1:
+        sl = bar["long_sl"]
+        risk = c - sl
+        tp1 = c + 1.5 * risk
+        tp2 = c + 2.5 * risk
+        tp3 = c + 4.0 * risk
+        risk_pct = (risk / c) * 100.0
+
+        st.update({
+            "pos": 1,
+            "entry": c,
+            "sl": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp3": tp3,
+            "tp1_hit": False,
+            "tp2_hit": False,
+        })
         send_telegram(
-            f"🚀 <b>CVS v5 BUY [{grade}]</b>\n"
-            f"Coin: <b>{symbol}.P</b> ({tf} | HTF {htf})\n"
-            f"Score: <b>{long_score}/10</b>\n"
-            f"Entry: <code>{fmt_px(c)}</code>\n"
-            f"SL: <code>{fmt_px(sl)}</code> ({stop_pct_l:.2f}%)\n"
-            f"TP1 (40% + BE): <code>{fmt_px(tp1)}</code>\n"
-            f"TP2 (30% + 1R): <code>{fmt_px(tp2)}</code>\n"
-            f"TP3 (30% Run): <code>{fmt_px(tp3)}</code>"
-        )
-    elif new_short:
-        sl, tp1, tp2, tp3 = c + stop_s, c - stop_s * 1.5, c - stop_s * 2.5, c - stop_s * 4.0
-        grade = "A++ ULTRA" if short_score >= 9 else "A+ SNIPER"
-        st.update({"posDir": -1, "entryPx": c, "stopDist": stop_s, "slPx": sl, "tp1Px": tp1, "tp2Px": tp2, "tp3Px": tp3, "hitTP1": False, "hitTP2": False})
-        send_telegram(
-            f"🔻 <b>CVS v5 SELL [{grade}]</b>\n"
-            f"Coin: <b>{symbol}.P</b> ({tf} | HTF {htf})\n"
-            f"Score: <b>{short_score}/10</b>\n"
-            f"Entry: <code>{fmt_px(c)}</code>\n"
-            f"SL: <code>{fmt_px(sl)}</code> ({stop_pct_s:.2f}%)\n"
-            f"TP1 (40% + BE): <code>{fmt_px(tp1)}</code>\n"
-            f"TP2 (30% + 1R): <code>{fmt_px(tp2)}</code>\n"
-            f"TP3 (30% Run): <code>{fmt_px(tp3)}</code>"
+            f"🟢 <b>CVS PRO v5 — BUY A+ SNIPER ({bar['long_score']}/10)</b>\n"
+            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n\n"
+            f"📍 Entry: <code>{fmt_price(c)}</code>\n"
+            f"🛑 SL: <code>{fmt_price(sl)}</code> ({risk_pct:.2f}%)\n"
+            f"🎯 TP1 (1.5R): <code>{fmt_price(tp1)}</code>\n"
+            f"🎯 TP2 (2.5R): <code>{fmt_price(tp2)}</code>\n"
+            f"🎯 TP3 (4.0R): <code>{fmt_price(tp3)}</code>\n\n"
+            f"📊 ADX: {bar['adx']:.1f} | CHOP: {bar['chop']:.1f} | RSI: {bar['rsi']:.1f} | Vol: {bar['rel_vol']:.2f}x"
         )
 
-    st["last_ts"] = last_ts
+    elif bar["short_signal"] and st["pos"] != -1:
+        sl = bar["short_sl"]
+        risk = sl - c
+        tp1 = c - 1.5 * risk
+        tp2 = c - 2.5 * risk
+        tp3 = c - 4.0 * risk
+        risk_pct = (risk / c) * 100.0
+
+        st.update({
+            "pos": -1,
+            "entry": c,
+            "sl": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "tp3": tp3,
+            "tp1_hit": False,
+            "tp2_hit": False,
+        })
+        send_telegram(
+            f"🔴 <b>CVS PRO v5 — SELL A+ SNIPER ({bar['short_score']}/10)</b>\n"
+            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n\n"
+            f"📍 Entry: <code>{fmt_price(c)}</code>\n"
+            f"🛑 SL: <code>{fmt_price(sl)}</code> ({risk_pct:.2f}%)\n"
+            f"🎯 TP1 (1.5R): <code>{fmt_price(tp1)}</code>\n"
+            f"🎯 TP2 (2.5R): <code>{fmt_price(tp2)}</code>\n"
+            f"🎯 TP3 (4.0R): <code>{fmt_price(tp3)}</code>\n\n"
+            f"📊 ADX: {bar['adx']:.1f} | CHOP: {bar['chop']:.1f} | RSI: {bar['rsi']:.1f} | Vol: {bar['rel_vol']:.2f}x"
+        )
+
+
+def analyze_pair(sym: str, tf: str, htf: str, state: dict, btc_bias: int) -> str:
+    df, src = fetch_klines(sym, tf, CANDLE_LIMIT)
+    htf_df, _ = fetch_klines(sym, htf, CANDLE_LIMIT)
+
+    df = calc_indicators(df)
+    htf_df = calc_indicators(htf_df)
+
+    key = f"{sym}_{tf}"
+    st = get_pair_state(state, key)
+    last_ts = st["last_ts"]
+
+    latest_ts = int(df["ts"].iloc[-1])
+    latest_close = float(df["close"].iloc[-1])
+
+    if last_ts >= latest_ts:
+        state[key] = st
+        line = f"{sym} ({tf}) [{src}]: {fmt_price(latest_close)} (Already checked | Pos:{st['pos']})"
+        print(line)
+        return line
+
+    # Catch-up scan: check up to last 3 missed closed candles so nothing is skipped
+    if last_ts == 0:
+        indices = [len(df) - 1]
+    else:
+        new_idxs = df.index[df["ts"] > last_ts].tolist()
+        indices = new_idxs[-3:] if new_idxs else [len(df) - 1]
+
+    last_bar = None
+    for idx in indices:
+        if idx < 205:
+            continue
+        bar = evaluate_bar(df, idx, htf_df, htf, tf, btc_bias, is_btc=(sym == "BTCUSDT"))
+        manage_active_trade(sym, tf, st, bar)
+        open_new_trade(sym, tf, src, st, bar)
+        st["last_ts"] = bar["ts"]
+        last_bar = bar
+
     state[key] = st
-    summary_line = f"{symbol} ({tf}): {fmt_px(c)} | Score L:{long_score} S:{short_score} | Pos:{st['posDir']}"
-    print(summary_line)
-    return summary_line
+
+    if last_bar is None:
+        line = f"{sym} ({tf}) [{src}]: {fmt_price(latest_close)} (Warming up)"
+        print(line)
+        return line
+
+    block_note = ""
+    if st["pos"] == 0:
+        if last_bar["long_score"] >= 7:
+            block_note = f" | L-Block: {','.join(last_bar['long_blocks'])}"
+        elif last_bar["short_score"] >= 7:
+            block_note = f" | S-Block: {','.join(last_bar['short_blocks'])}"
+
+    line = (
+        f"{sym} ({tf}) [{src}]: {fmt_price(last_bar['close'])} | "
+        f"Score L:{last_bar['long_score']} S:{last_bar['short_score']} | "
+        f"Pos:{st['pos']}{block_note}"
+    )
+    print(line)
+    return line
 
 
-def run_once():
+def get_btc_macro_bias() -> int:
+    try:
+        btc_1h, _ = fetch_klines("BTCUSDT", "1h", 260)
+        btc_1h = calc_indicators(btc_1h)
+        row = btc_1h.iloc[-1]
+        if row["close"] > row["ema50"]:
+            return 1
+        if row["close"] < row["ema50"]:
+            return -1
+        return 0
+    except Exception as e:
+        print(f"[WARN] BTC macro filter fallback neutral: {e}")
+        return 0
+
+
+def run_once() -> list:
     state = load_state()
+    btc_bias = get_btc_macro_bias()
     summary = []
     for sym, tf, htf in PAIRS:
         try:
-            summary.append(analyze_pair(sym, tf, htf, state))
+            summary.append(analyze_pair(sym, tf, htf, state, btc_bias))
         except Exception as e:
             err = f"[ERROR] {sym} {tf}: {e}"
             print(err)
@@ -489,10 +791,9 @@ def run_once():
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
-        summary = run_once()
+        run_once()
     else:
         print("CVS PRO v5 Telegram Bot started (checking every 60s)...")
-        send_telegram("✅ <b>CVS PRO v5 Bot Online</b>\nTracking: ETH (15m), BTC (15m), SOL (1h)")
         while True:
             run_once()
             time.sleep(60)
