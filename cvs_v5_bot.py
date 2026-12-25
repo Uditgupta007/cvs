@@ -19,13 +19,14 @@ PAIRS = [
     ("SOLUSDT", "1h", "4h"),
 ]
 
-MIN_SCORE = 8          # A+ Sniper minimum score (out of 10)
-MIN_SCORE_GAP = 3      # Long - Short >= 3 (allows L:8 S:5)
-MIN_SL_PCT = 0.0035    # 0.35% minimum SL distance
-MAX_SL_PCT = 0.0350    # 3.50% maximum SL distance
-MIN_LEVERAGE = 3       # Minimum auto leverage
-MAX_LEVERAGE = 25      # Maximum auto leverage (capped at 25x)
+MIN_SCORE = 8                # A+ Sniper minimum score (out of 10)
+MIN_SCORE_GAP = 3            # Long - Short >= 3 (allows L:8 S:5)
+MIN_SL_PCT = 0.0035          # 0.35% minimum SL distance
+MAX_SL_PCT = 0.0350          # 3.50% maximum SL distance
+MIN_LEVERAGE = 3             # Minimum auto leverage
+MAX_LEVERAGE = 25            # Maximum auto leverage (capped at 25X)
 TARGET_SL_MARGIN_PCT = 20.0  # ~20% margin impact on SL hit (safe from liquidation)
+SEND_EXIT_ALERTS = False     # False = Cornix khud TP/SL updates post karega (no duplicate/parse error)
 CANDLE_LIMIT = 400
 
 TF_MS = {
@@ -58,7 +59,7 @@ def send_telegram(msg: str):
             else:
                 print(f"[ERROR] Telegram ({cid}): {r.text}")
         except Exception as e:
-            print(f"[ERROR] Telegram exception ({cid}):", e)
+            print(f"[ERROR] Telegram exception ({cid}): {e}")
 
 
 # ================= STATE =================
@@ -344,11 +345,17 @@ def fmt_price(price: float) -> str:
     return f"{price:.4f}"
 
 
+def fmt_cornix_symbol(sym: str) -> str:
+    if sym.endswith("USDT"):
+        return f"#{sym[:-4]}/USDT"
+    return f"#{sym}"
+
+
 def get_leverage(risk_pct: float) -> str:
-    """Auto-calculates safe isolated leverage based on SL distance, capped at MAX_LEVERAGE (25x)."""
+    """Auto-calculates single safe isolated leverage for Cornix, capped at MAX_LEVERAGE (25X)."""
     raw_lev = int(TARGET_SL_MARGIN_PCT / max(risk_pct, 0.25))
     lev = max(MIN_LEVERAGE, min(raw_lev, MAX_LEVERAGE))
-    return f"Isolated {lev}x"
+    return f"Isolated ({lev}X)"
 
 
 # ================= CORE EVALUATION =================
@@ -562,25 +569,19 @@ def manage_active_trade(sym: str, tf: str, st: dict, bar: dict):
     c = bar["close"]
 
     if pos == 1:
-        # Check SL first (conservative)
         if l <= st["sl"]:
-            reason = "BREAKEVEN / TRAIL SL HIT" if st["tp1_hit"] else "STOP LOSS HIT"
-            emoji = "🛡️" if st["tp1_hit"] else "🛑"
-            send_telegram(
-                f"{emoji} <b>{sym} ({tf}) — LONG {reason}</b>\n"
-                f"Entry: <code>{fmt_price(st['entry'])}</code>\n"
-                f"Exit: <code>{fmt_price(st['sl'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                reason = "BREAKEVEN / TRAIL SL HIT" if st["tp1_hit"] else "STOP LOSS HIT"
+                emoji = "🛡️" if st["tp1_hit"] else "🛑"
+                send_telegram(f"{emoji} <b>{sym} LONG {reason}</b> | Exit: {fmt_price(st['sl'])}")
             st["pos"] = 0
             st["tp1_hit"] = False
             st["tp2_hit"] = False
             return
 
         if h >= st["tp3"]:
-            send_telegram(
-                f"🏆 <b>{sym} ({tf}) — LONG TP3 HIT (4.0R) — CLOSED</b>\n"
-                f"Entry: <code>{fmt_price(st['entry'])}</code> | TP3: <code>{fmt_price(st['tp3'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                send_telegram(f"🏆 <b>{sym} LONG TP3 HIT — CLOSED</b> | TP3: {fmt_price(st['tp3'])}")
             st["pos"] = 0
             st["tp1_hit"] = False
             st["tp2_hit"] = False
@@ -590,39 +591,28 @@ def manage_active_trade(sym: str, tf: str, st: dict, bar: dict):
             st["tp2_hit"] = True
             st["tp1_hit"] = True
             st["sl"] = st["tp1"]
-            send_telegram(
-                f"🎯 <b>{sym} ({tf}) — LONG TP2 HIT (2.5R)</b>\n"
-                f"Price: <code>{fmt_price(c)}</code>\n"
-                f"SL Trailed to TP1: <code>{fmt_price(st['sl'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                send_telegram(f"🎯 <b>{sym} LONG TP2 HIT</b> | Price: {fmt_price(c)}")
         elif (not st["tp1_hit"]) and h >= st["tp1"]:
             st["tp1_hit"] = True
             st["sl"] = st["entry"]
-            send_telegram(
-                f"✅ <b>{sym} ({tf}) — LONG TP1 HIT (1.5R)</b>\n"
-                f"Price: <code>{fmt_price(c)}</code>\n"
-                f"SL Moved to Breakeven: <code>{fmt_price(st['sl'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                send_telegram(f"✅ <b>{sym} LONG TP1 HIT</b> | Price: {fmt_price(c)}")
 
     elif pos == -1:
         if h >= st["sl"]:
-            reason = "BREAKEVEN / TRAIL SL HIT" if st["tp1_hit"] else "STOP LOSS HIT"
-            emoji = "🛡️" if st["tp1_hit"] else "🛑"
-            send_telegram(
-                f"{emoji} <b>{sym} ({tf}) — SHORT {reason}</b>\n"
-                f"Entry: <code>{fmt_price(st['entry'])}</code>\n"
-                f"Exit: <code>{fmt_price(st['sl'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                reason = "BREAKEVEN / TRAIL SL HIT" if st["tp1_hit"] else "STOP LOSS HIT"
+                emoji = "🛡️" if st["tp1_hit"] else "🛑"
+                send_telegram(f"{emoji} <b>{sym} SHORT {reason}</b> | Exit: {fmt_price(st['sl'])}")
             st["pos"] = 0
             st["tp1_hit"] = False
             st["tp2_hit"] = False
             return
 
         if l <= st["tp3"]:
-            send_telegram(
-                f"🏆 <b>{sym} ({tf}) — SHORT TP3 HIT (4.0R) — CLOSED</b>\n"
-                f"Entry: <code>{fmt_price(st['entry'])}</code> | TP3: <code>{fmt_price(st['tp3'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                send_telegram(f"🏆 <b>{sym} SHORT TP3 HIT — CLOSED</b> | TP3: {fmt_price(st['tp3'])}")
             st["pos"] = 0
             st["tp1_hit"] = False
             st["tp2_hit"] = False
@@ -632,23 +622,18 @@ def manage_active_trade(sym: str, tf: str, st: dict, bar: dict):
             st["tp2_hit"] = True
             st["tp1_hit"] = True
             st["sl"] = st["tp1"]
-            send_telegram(
-                f"🎯 <b>{sym} ({tf}) — SHORT TP2 HIT (2.5R)</b>\n"
-                f"Price: <code>{fmt_price(c)}</code>\n"
-                f"SL Trailed to TP1: <code>{fmt_price(st['sl'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                send_telegram(f"🎯 <b>{sym} SHORT TP2 HIT</b> | Price: {fmt_price(c)}")
         elif (not st["tp1_hit"]) and l <= st["tp1"]:
             st["tp1_hit"] = True
             st["sl"] = st["entry"]
-            send_telegram(
-                f"✅ <b>{sym} ({tf}) — SHORT TP1 HIT (1.5R)</b>\n"
-                f"Price: <code>{fmt_price(c)}</code>\n"
-                f"SL Moved to Breakeven: <code>{fmt_price(st['sl'])}</code>"
-            )
+            if SEND_EXIT_ALERTS:
+                send_telegram(f"✅ <b>{sym} SHORT TP1 HIT</b> | Price: {fmt_price(c)}")
 
 
 def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
     c = bar["close"]
+    pair_tag = fmt_cornix_symbol(sym)
 
     if bar["long_signal"] and st["pos"] != 1:
         sl = bar["long_sl"]
@@ -670,15 +655,17 @@ def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
             "tp2_hit": False,
         })
         send_telegram(
-            f"🟢 <b>CVS PRO v5 — BUY A+ SNIPER ({bar['long_score']}/10)</b>\n"
-            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n"
-            f"⚡ Leverage: <b>{lev_text}</b>\n\n"
-            f"📍 Entry: <code>{fmt_price(c)}</code>\n"
-            f"🛑 SL: <code>{fmt_price(sl)}</code> ({risk_pct:.2f}%)\n"
-            f"🎯 TP1 (1.5R): <code>{fmt_price(tp1)}</code>\n"
-            f"🎯 TP2 (2.5R): <code>{fmt_price(tp2)}</code>\n"
-            f"🎯 TP3 (4.0R): <code>{fmt_price(tp3)}</code>\n\n"
-            f"📊 ADX: {bar['adx']:.1f} | CHOP: {bar['chop']:.1f} | RSI: {bar['rsi']:.1f} | Vol: {bar['rel_vol']:.2f}x"
+            f"🟢 <b>{pair_tag}</b>\n"
+            f"Signal Type: Regular (Long)\n"
+            f"Leverage: {lev_text}\n\n"
+            f"Entry Targets:\n"
+            f"{fmt_price(c)}\n\n"
+            f"Take-Profit Targets:\n"
+            f"1) {fmt_price(tp1)}\n"
+            f"2) {fmt_price(tp2)}\n"
+            f"3) {fmt_price(tp3)}\n\n"
+            f"Stop Targets:\n"
+            f"1) {fmt_price(sl)}"
         )
 
     elif bar["short_signal"] and st["pos"] != -1:
@@ -701,15 +688,17 @@ def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
             "tp2_hit": False,
         })
         send_telegram(
-            f"🔴 <b>CVS PRO v5 — SELL A+ SNIPER ({bar['short_score']}/10)</b>\n"
-            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n"
-            f"⚡ Leverage: <b>{lev_text}</b>\n\n"
-            f"📍 Entry: <code>{fmt_price(c)}</code>\n"
-            f"🛑 SL: <code>{fmt_price(sl)}</code> ({risk_pct:.2f}%)\n"
-            f"🎯 TP1 (1.5R): <code>{fmt_price(tp1)}</code>\n"
-            f"🎯 TP2 (2.5R): <code>{fmt_price(tp2)}</code>\n"
-            f"🎯 TP3 (4.0R): <code>{fmt_price(tp3)}</code>\n\n"
-            f"📊 ADX: {bar['adx']:.1f} | CHOP: {bar['chop']:.1f} | RSI: {bar['rsi']:.1f} | Vol: {bar['rel_vol']:.2f}x"
+            f"🔴 <b>{pair_tag}</b>\n"
+            f"Signal Type: Regular (Short)\n"
+            f"Leverage: {lev_text}\n\n"
+            f"Entry Targets:\n"
+            f"{fmt_price(c)}\n\n"
+            f"Take-Profit Targets:\n"
+            f"1) {fmt_price(tp1)}\n"
+            f"2) {fmt_price(tp2)}\n"
+            f"3) {fmt_price(tp3)}\n\n"
+            f"Stop Targets:\n"
+            f"1) {fmt_price(sl)}"
         )
 
 
