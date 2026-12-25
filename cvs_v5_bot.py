@@ -23,6 +23,9 @@ MIN_SCORE = 8          # A+ Sniper minimum score (out of 10)
 MIN_SCORE_GAP = 3      # Long - Short >= 3 (allows L:8 S:5)
 MIN_SL_PCT = 0.0035    # 0.35% minimum SL distance
 MAX_SL_PCT = 0.0350    # 3.50% maximum SL distance
+MIN_LEVERAGE = 3       # Minimum auto leverage
+MAX_LEVERAGE = 25      # Maximum auto leverage (capped at 25x)
+TARGET_SL_MARGIN_PCT = 20.0  # ~20% margin impact on SL hit (safe from liquidation)
 CANDLE_LIMIT = 400
 
 TF_MS = {
@@ -55,7 +58,7 @@ def send_telegram(msg: str):
             else:
                 print(f"[ERROR] Telegram ({cid}): {r.text}")
         except Exception as e:
-            print(f"[ERROR] Telegram exception ({cid}): {e}")
+            print(f"[ERROR] Telegram exception ({cid}):", e)
 
 
 # ================= STATE =================
@@ -339,6 +342,13 @@ def fmt_price(price: float) -> str:
     if price >= 10:
         return f"{price:.3f}"
     return f"{price:.4f}"
+
+
+def get_leverage(risk_pct: float) -> str:
+    """Auto-calculates safe isolated leverage based on SL distance, capped at MAX_LEVERAGE (25x)."""
+    raw_lev = int(TARGET_SL_MARGIN_PCT / max(risk_pct, 0.25))
+    lev = max(MIN_LEVERAGE, min(raw_lev, MAX_LEVERAGE))
+    return f"Isolated {lev}x"
 
 
 # ================= CORE EVALUATION =================
@@ -647,6 +657,7 @@ def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
         tp2 = c + 2.5 * risk
         tp3 = c + 4.0 * risk
         risk_pct = (risk / c) * 100.0
+        lev_text = get_leverage(risk_pct)
 
         st.update({
             "pos": 1,
@@ -660,7 +671,8 @@ def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
         })
         send_telegram(
             f"🟢 <b>CVS PRO v5 — BUY A+ SNIPER ({bar['long_score']}/10)</b>\n"
-            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n\n"
+            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n"
+            f"⚡ Leverage: <b>{lev_text}</b>\n\n"
             f"📍 Entry: <code>{fmt_price(c)}</code>\n"
             f"🛑 SL: <code>{fmt_price(sl)}</code> ({risk_pct:.2f}%)\n"
             f"🎯 TP1 (1.5R): <code>{fmt_price(tp1)}</code>\n"
@@ -676,6 +688,7 @@ def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
         tp2 = c - 2.5 * risk
         tp3 = c - 4.0 * risk
         risk_pct = (risk / c) * 100.0
+        lev_text = get_leverage(risk_pct)
 
         st.update({
             "pos": -1,
@@ -689,7 +702,8 @@ def open_new_trade(sym: str, tf: str, src: str, st: dict, bar: dict):
         })
         send_telegram(
             f"🔴 <b>CVS PRO v5 — SELL A+ SNIPER ({bar['short_score']}/10)</b>\n"
-            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n\n"
+            f"Pair: <b>{sym}</b> ({tf}) | Feed: <code>{src}</code>\n"
+            f"⚡ Leverage: <b>{lev_text}</b>\n\n"
             f"📍 Entry: <code>{fmt_price(c)}</code>\n"
             f"🛑 SL: <code>{fmt_price(sl)}</code> ({risk_pct:.2f}%)\n"
             f"🎯 TP1 (1.5R): <code>{fmt_price(tp1)}</code>\n"
