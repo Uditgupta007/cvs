@@ -1,6 +1,6 @@
 {
   "ETHUSDT_15m": {
-    "last_ts": 1798179300000,
+    "last_ts": 1798180200000,
     "posDir": 1,
     "cooldown_left": 0,
     "entryPx": 1572.32,
@@ -13,7 +13,7 @@
     "hitTP2": false
   },
   "BTCUSDT_15m": {
-    "last_ts": 1798179300000,
+    "last_ts": 1798180200000,
     "posDir": 0,
     "cooldown_left": 0
   },
